@@ -1,0 +1,33 @@
+# Render Blueprint — one web service that serves the API *and* the built React app.
+# Render dashboard → New → Blueprint → pick this repo. You'll be asked for the secret values.
+services:
+  - type: web
+    name: dabms-app
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm --prefix dabms/frontend ci --include=dev && npm --prefix dabms/frontend run build && npm --prefix dabms/backend ci
+    startCommand: node dabms/backend/server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: NODE_ENV
+        value: production
+      - key: JWT_SECRET
+        generateValue: true
+      - key: MONGODB_URI
+        sync: false
+      - key: APP_TIMEZONE
+        value: Europe/Warsaw
+      # optional — see dabms/backend/.env.example
+      - key: CLOUDINARY_CLOUD_NAME
+        sync: false
+      - key: CLOUDINARY_API_KEY
+        sync: false
+      - key: CLOUDINARY_API_SECRET
+        sync: false
+      - key: PAYPAL_CLIENT_ID
+        sync: false
+      - key: PAYPAL_CLIENT_SECRET
+        sync: false

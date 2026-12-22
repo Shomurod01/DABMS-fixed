@@ -1,19 +1,25 @@
-const mongoose = require('mongoose');
- const dotenv = require('dotenv');
+const dotenv = require('dotenv');
+const { connectDB } = require('./config/db');
 const User = require('./models/User');
 
 dotenv.config();
 
 const updateImages = async () => {
   try {
-    await mongoose.connect(process.env.MONGODB_URI);
+    await connectDB();
     
-    await User.updateOne({ email: 'dr.smith@dabms.com' }, { profileImage: '/doctor_smith.png' });
-      await User.updateOne({ email: 'dr.jane@dabms.com' }, { profileImage: '/doctor_jane.png' });
-       await User.updateOne({ email: 'dr.king@dabms.com' }, { profileImage: '/doctor_king.png' });
-     await User.updateOne({ email: 'dr.connor@dabms.com' }, { profileImage: '/doctor_sarah.png' });
-    await User.updateOne({ email: 'dr.chang@dabms.com' }, { profileImage: '/doctor_chang.png' });
-    
+    const images = {
+      'dr.smith@dabms.com':  '/doctor_smith.png',
+      'dr.jane@dabms.com':   '/doctor_jane.png',
+      'dr.king@dabms.com':   '/doctor_king.png',
+      'dr.connor@dabms.com': '/doctor_sarah.png',
+      'dr.chang@dabms.com':  '/doctor_chang.png',
+    };
+    for (const [email, profileImage] of Object.entries(images)) {
+      const user = await User.findByEmail(email);
+      if (user) await User.update(user._id, { profileImage });
+    }
+
     console.log('Updated profile images successfully.');
     process.exit(0);
   } catch (err) {

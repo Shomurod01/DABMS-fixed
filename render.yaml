@@ -16,7 +16,7 @@ services:
         value: production
       - key: JWT_SECRET
         generateValue: true
-      - key: MONGODB_URI
+      - key: DATABASE_URL
         sync: false
       - key: APP_TIMEZONE
         value: Europe/Warsaw

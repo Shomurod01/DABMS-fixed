@@ -21,7 +21,7 @@ exports.register = asyncHandler(async (req, res) => {
     throw new AppError('Name, email and password are required', 400);
   }
 
-  const existing = await User.findOne({ email });
+  const existing = await User.findByEmail(email);
   if (existing) throw new AppError('An account with that email already exists', 400);
 
   const user = await User.create({
@@ -46,10 +46,10 @@ exports.login = asyncHandler(async (req, res) => {
     throw new AppError('Please enter your email and password', 400);
   }
 
-  const user = await User.findOne({ email }).select('+password');
+  const user = await User.findByEmail(email);
   if (!user) throw new AppError('Wrong email or password', 401);
 
-  const isMatch = await user.matchPassword(password);
+  const isMatch = await User.passwordMatches(user._id, password);
   if (!isMatch) throw new AppError('Wrong email or password', 401);
 
   if (!user.isActive) throw new AppError('Your account has been disabled. Please contact support.', 403);
@@ -63,7 +63,7 @@ exports.getMe = asyncHandler(async (req, res) => {
 
   let doctorProfile = null;
   if (user.role === 'doctor') {
-    doctorProfile = await Doctor.findOne({ user: user._id });
+    doctorProfile = await Doctor.findByUserId(user._id);
   }
 
   res.status(200).json({ success: true, user, doctorProfile });
@@ -90,10 +90,7 @@ exports.updateProfile = asyncHandler(async (req, res) => {
     updates.profileImage = req.file.path;
   }
 
-  const user = await User.findByIdAndUpdate(req.user._id, updates, {
-    new: true,
-    runValidators: true,
-  });
+  const user = await User.update(req.user._id, updates);
 
   res.status(200).json({ success: true, message: 'Profile updated', user });
 });
@@ -106,15 +103,12 @@ exports.changePassword = asyncHandler(async (req, res) => {
     throw new AppError('Please enter your current and new password', 400);
   }
 
-  const user = await User.findById(req.user._id).select('+password');
-
-  const isMatch = await user.matchPassword(currentPassword);
+  const isMatch = await User.passwordMatches(req.user._id, currentPassword);
   if (!isMatch) throw new AppError('Your current password is wrong', 400);
 
-  user.password = newPassword;
-  await user.save();
+  await User.setPassword(req.user._id, newPassword);
 
-  sendTokenResponse(user, 200, res, 'Password changed successfully');
+  sendTokenResponse(req.user, 200, res, 'Password changed successfully');
 });
 
 // send a password reset link to the users email
@@ -125,14 +119,13 @@ exports.forgotPassword = asyncHandler(async (req, res) => {
   // always give the same answer, so this can't be used to find out who has an account
   const genericReply = { success: true, message: 'If an account exists for that email, a reset link is on its way' };
 
-  const user = await User.findOne({ email });
+  const user = await User.findByEmail(email);
   if (!user || !user.isActive) return res.status(200).json(genericReply);
 
   const resetToken = crypto.randomBytes(20).toString('hex');
 
-  user.resetPasswordToken  = crypto.createHash('sha256').update(resetToken).digest('hex');
-  user.resetPasswordExpire = Date.now() + 10 * 60 * 1000; // expires in 10 minutes
-  await user.save({ validateBeforeSave: false });
+  const hashedToken = crypto.createHash('sha256').update(resetToken).digest('hex');
+  await User.saveResetToken(user._id, hashedToken, new Date(Date.now() + 10 * 60 * 1000)); // expires in 10 minutes
 
   const resetUrl = `${frontendUrl()}/reset-password/${resetToken}`;
 
@@ -157,17 +150,8 @@ exports.resetPassword = asyncHandler(async (req, res) => {
 
   const hashedToken = crypto.createHash('sha256').update(String(req.params.token)).digest('hex');
 
-  const user = await User.findOne({
-    resetPasswordToken:  hashedToken,
-    resetPasswordExpire: { $gt: Date.now() },
-  });
-
+  const user = await User.resetPassword(hashedToken, req.body.password);
   if (!user) throw new AppError('This reset link has expired or is invalid', 400);
-
-  user.password            = req.body.password;
-  user.resetPasswordToken  = undefined;
-  user.resetPasswordExpire = undefined;
-  await user.save();
 
   sendTokenResponse(user, 200, res, 'Password reset successfully');
 });

@@ -1,5 +1,5 @@
-const mongoose = require('mongoose');
 const dotenv = require('dotenv');
+const { connectDB } = require('./config/db');
 const User = require('./models/User');
 const Doctor = require('./models/Doctor');
 const { upcomingSlots } = require('./utils/seedHelpers');
@@ -35,10 +35,10 @@ const seedData = async () => {
       process.exit(1);
     }
 
-    await mongoose.connect(process.env.MONGODB_URI);
-    console.log('MongoDB connected');
+    await connectDB();
+    console.log('Database connected');
 
-    if (!(await User.findOne({ email: adminEmail }))) {
+    if (!(await User.findByEmail(adminEmail))) {
       await User.create({ name: 'Super Admin', email: adminEmail, password: adminPassword, role: 'admin' });
       console.log(`Admin user added: ${adminEmail}`);
     } else {
@@ -47,7 +47,7 @@ const seedData = async () => {
 
     if (withDemoDocs) {
       for (const d of demoDoctors) {
-        if (await User.findOne({ email: d.email })) continue;
+        if (await User.findByEmail(d.email)) continue;
         const user = await User.create({
           name: d.name, email: d.email, password: 'Doctor@123', phone: d.phone,
           gender: d.gender, role: 'doctor', profileImage: d.image,

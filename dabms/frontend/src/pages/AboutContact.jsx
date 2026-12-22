@@ -4,7 +4,7 @@ export const About = () => (
     <div className="text-center mb-14">
       <h1 className="font-display text-5xl text-dark mb-4">About DABMS</h1>
       <p className="text-muted text-lg max-w-xl mx-auto">
-        A modern healthcare appointment platform built with the MERN stack.
+        A modern healthcare appointment platform built with React, Express, Node.js and Supabase.
       </p>
     </div>
 
@@ -18,7 +18,7 @@ export const About = () => (
       <div className="card">
         <h2 className="font-display text-2xl text-dark mb-3">Technology</h2>
         <p className="text-muted leading-relaxed">
-          Built on the MERN stack (MongoDB, Express.js, React.js, Node.js) with JWT-based authentication, Cloudinary image storage, and PayPal payment integration. Secure, fast, and scalable.
+          Built with React.js, Express.js, Node.js and Supabase, with JWT-based authentication, Cloudinary image storage, and PayPal payment integration. Secure, fast, and scalable.
         </p>
       </div>
     </div>

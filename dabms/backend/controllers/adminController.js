@@ -2,54 +2,33 @@ const User        = require('../models/User');
 const Doctor      = require('../models/Doctor');
 const Appointment = require('../models/Appointment');
 const { asyncHandler, AppError } = require('../middleware/errorMiddleware');
-const { escapeRegex, asString, parsePagination } = require('../utils/query');
-const { cancelAppointmentAtomically } = require('../utils/slots');
+const { asString, parsePagination } = require('../utils/query');
+const { transaction } = require('../config/db');
 
-const ROLES    = ['patient', 'doctor', 'admin'];
-const STATUSES = ['pending', 'confirmed', 'completed', 'cancelled'];
+const ROLES = ['patient', 'doctor', 'admin'];
 
 exports.getAdminDashboard = asyncHandler(async (req, res) => {
-  const [totalDoctors, pendingVerification, totalPatients, totalAppointments, recentAppointments, revenue, monthlyRevenue] =
+  const [doctors, patients, { total: totalAppointments }, { appointments }, totalRevenue, monthlyRevenue] =
     await Promise.all([
-      Doctor.countDocuments(),
-      Doctor.countDocuments({ isVerified: false }),
-      User.countDocuments({ role: 'patient' }),
-      Appointment.countDocuments(),
-      Appointment.find()
-        .populate('patient', 'name email profileImage')
-        .populate({ path: 'doctor', populate: { path: 'user', select: 'name profileImage' } })
-        .sort({ createdAt: -1 })
-        .limit(8),
-      Appointment.aggregate([
-        { $match: { 'payment.status': 'paid' } },
-        { $group: { _id: null, total: { $sum: '$amount' } } },
-      ]),
-      // newest 12 months (sorted newest-first so $limit keeps the RECENT ones)
-      Appointment.aggregate([
-        { $match: { 'payment.status': 'paid' } },
-        {
-          $group: {
-            _id:   { month: { $month: '$createdAt' }, year: { $year: '$createdAt' } },
-            total: { $sum: '$amount' },
-            count: { $sum: 1 },
-          },
-        },
-        { $sort: { '_id.year': -1, '_id.month': -1 } },
-        { $limit: 12 },
-      ]),
+      Doctor.counts(),
+      User.list({ role: 'patient', limit: 0, skip: 0 }),
+      Appointment.stats({}),
+      Appointment.list({ limit: 8 }),
+      Appointment.totalRevenue(),
+      Appointment.monthlyRevenue(),
     ]);
 
   res.status(200).json({
     success: true,
     stats: {
-      totalDoctors,
-      pendingVerification,
-      totalPatients,
+      totalDoctors: doctors.total,
+      pendingVerification: doctors.unverified,
+      totalPatients: patients.total,
       totalAppointments,
-      totalRevenue: revenue[0]?.total || 0,
+      totalRevenue,
     },
-    recentAppointments,
-    monthlyRevenue: monthlyRevenue.reverse(), // oldest → newest for the chart
+    recentAppointments: appointments,
+    monthlyRevenue,
   });
 });
 
@@ -59,28 +38,21 @@ exports.getAllUsers = asyncHandler(async (req, res) => {
   const role   = asString(req.query.role);
   const search = asString(req.query.search);
 
-  const filter = {};
-  if (ROLES.includes(role)) filter.role = role;
-  if (search)               filter.name = { $regex: escapeRegex(search), $options: 'i' };
-
-  const [users, total] = await Promise.all([
-    User.find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit),
-    User.countDocuments(filter),
-  ]);
+  const { users, total } = await User.list({
+    role: ROLES.includes(role) ? role : undefined,
+    search, limit, skip,
+  });
 
   res.status(200).json({ success: true, count: users.length, total, users });
 });
 
 exports.toggleUserStatus = asyncHandler(async (req, res) => {
-  if (req.params.id === req.user._id.toString()) {
+  if (req.params.id === req.user._id) {
     throw new AppError("You can't disable your own account", 400);
   }
 
-  const user = await User.findById(req.params.id);
+  const user = await User.toggleActive(req.params.id);
   if (!user) throw new AppError('User not found', 404);
-
-  user.isActive = !user.isActive;
-  await user.save({ validateBeforeSave: false });
 
   res.status(200).json({
     success: true,
@@ -106,37 +78,26 @@ exports.addDoctor = asyncHandler(async (req, res) => {
     }
   }
 
-  const existing = await User.findOne({ email });
+  const existing = await User.findByEmail(email);
   if (existing) throw new AppError('That email is already registered', 400);
 
-  const user = await User.create({
-    name, email, password, phone, gender,
-    role: 'doctor',
-    profileImage: req.file?.path || '',
-  });
-
-  let doctor;
-  try {
-    doctor = await Doctor.create({
-      user: user._id,
-      speciality, degree,
-      experience: parseInt(experience),
-      about,
-      fees: parseFloat(fees),
+  // saved together, so a problem with the doctor details can't leave a half-created account behind
+  const { user, doctor } = await transaction(async (client) => {
+    const newUser = await User.create({
+      name, email, password, phone, gender,
+      role: 'doctor',
+      profileImage: req.file?.path || '',
+    }, client);
+    const newDoctor = await Doctor.create({
+      user: newUser._id,
+      speciality, degree, experience, about, fees,
       address: parsedAddress,
       isVerified: true,
-    });
-  } catch (err) {
-    // don't leave a half-created doctor account behind (it would block the email)
-    await User.findByIdAndDelete(user._id);
-    throw err;
-  }
+    }, client);
+    return { user: newUser, doctor: newDoctor };
+  });
 
-  // never send the password hash back
-  const safeUser = user.toObject();
-  delete safeUser.password;
-
-  res.status(201).json({ success: true, message: 'Doctor added successfully', doctor, user: safeUser });
+  res.status(201).json({ success: true, message: 'Doctor added successfully', doctor, user });
 });
 
 
@@ -144,27 +105,17 @@ exports.getAllDoctors = asyncHandler(async (req, res) => {
   const { page, limit, skip } = parsePagination(req.query, { defaultLimit: 20 });
   const verified = asString(req.query.verified);
 
-  const filter = {};
-  if (verified !== undefined) filter.isVerified = verified === 'true';
-
-  const [doctors, total] = await Promise.all([
-    Doctor.find(filter)
-      .populate('user', 'name email profileImage phone gender isActive')
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit),
-    Doctor.countDocuments(filter),
-  ]);
+  const { doctors, total } = await Doctor.listAll({
+    verified: verified === undefined ? undefined : verified === 'true',
+    limit, skip,
+  });
 
   res.status(200).json({ success: true, count: doctors.length, total, doctors });
 });
 
 exports.verifyDoctor = asyncHandler(async (req, res) => {
-  const doctor = await Doctor.findById(req.params.id);
+  const doctor = await Doctor.toggleVerified(req.params.id);
   if (!doctor) throw new AppError('Doctor not found', 404);
-
-  doctor.isVerified = !doctor.isVerified;
-  await doctor.save();
 
   res.status(200).json({
     success: true,
@@ -175,23 +126,17 @@ exports.verifyDoctor = asyncHandler(async (req, res) => {
 
 
 exports.updateDoctor = asyncHandler(async (req, res) => {
-  const doctor = await Doctor.findById(req.params.id);
-  if (!doctor) throw new AppError('Doctor not found', 404);
+  if (!(await Doctor.findById(req.params.id))) throw new AppError('Doctor not found', 404);
 
-  const fields = ['speciality', 'degree', 'experience', 'about', 'fees', 'available', 'address'];
-  fields.forEach((f) => {
-    if (req.body[f] !== undefined) {
-      if (f === 'address' && typeof req.body[f] === 'string') {
-        try { doctor[f] = JSON.parse(req.body[f]); } catch (e) { throw new AppError('Address is not valid', 400); }
-      } else if (f === 'available' && typeof req.body[f] === 'string') {
-        doctor[f] = req.body[f] === 'true';
-      } else {
-        doctor[f] = req.body[f];
-      }
-    }
+  const { speciality, degree, experience, about, fees, available } = req.body;
+  let { address } = req.body;
+  if (typeof address === 'string') {
+    try { address = JSON.parse(address); } catch (e) { throw new AppError('Address is not valid', 400); }
+  }
+
+  const doctor = await Doctor.update(req.params.id, {
+    speciality, degree, experience, about, fees, available, address,
   });
-
-  await doctor.save();
   res.status(200).json({ success: true, message: 'Doctor updated', doctor });
 });
 
@@ -200,31 +145,23 @@ exports.getAllAppointments = asyncHandler(async (req, res) => {
   const { page, limit, skip } = parsePagination(req.query, { defaultLimit: 20 });
   const status = asString(req.query.status);
 
-  const filter = {};
-  if (STATUSES.includes(status)) filter.status = status;
-
-  const [appointments, total] = await Promise.all([
-    Appointment.find(filter)
-      .populate('patient', 'name email profileImage')
-      .populate({ path: 'doctor', populate: { path: 'user', select: 'name profileImage' } })
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit),
-    Appointment.countDocuments(filter),
-  ]);
+  const { appointments, total } = await Appointment.list({
+    status: Appointment.STATUSES.includes(status) ? status : undefined,
+    limit, skip,
+  });
 
   res.status(200).json({ success: true, count: appointments.length, total, appointments });
 });
 
 
 exports.cancelAppointment = asyncHandler(async (req, res) => {
-  const filter = { _id: req.params.id };
+  const scope = { id: req.params.id };
 
-  // this used to leave the doctor's slot marked as booked forever — now it's freed
-  const cancelled = await cancelAppointmentAtomically(filter, asString(req.body.reason) || 'Cancelled by admin', 'admin');
+  // also frees the doctor's slot
+  const cancelled = await Appointment.cancel(scope, asString(req.body.reason) || 'Cancelled by admin', 'admin');
 
   if (!cancelled) {
-    const exists = await Appointment.exists(filter);
+    const exists = await Appointment.exists(scope);
     throw new AppError(exists ? "This appointment can't be cancelled" : 'Appointment not found', exists ? 400 : 404);
   }
 

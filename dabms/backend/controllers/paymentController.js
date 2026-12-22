@@ -42,9 +42,9 @@ const getPayPalAccessToken = async () => {
 
 // only the appointment's own patient can pay for it
 const loadOwnAppointment = async (id, userId) => {
-  const appointment = await Appointment.findById(id);
+  const appointment = await Appointment.findWithDetails(id);
   if (!appointment) throw new AppError('Appointment not found', 404);
-  if (appointment.patient.toString() !== userId.toString()) throw new AppError('Not authorized', 403);
+  if (appointment.patient._id !== userId) throw new AppError('Not authorized', 403);
   return appointment;
 };
 
@@ -65,7 +65,7 @@ exports.createPayPalOrder = asyncHandler(async (req, res) => {
     intent: 'CAPTURE',
     purchase_units: [
       {
-        reference_id: appointment._id.toString(),
+        reference_id: appointment._id,
         description:  `Doctor Appointment - ${appointment.doctorData.name}`,
         amount: {
           currency_code: currency(),
@@ -99,8 +99,7 @@ exports.createPayPalOrder = asyncHandler(async (req, res) => {
   }
 
   // remember which PayPal order belongs to this appointment
-  appointment.payment.paypalOrderId = order.id;
-  await appointment.save();
+  await Appointment.savePayPalOrder(appointment._id, order.id);
 
   res.status(200).json({ success: true, orderId: order.id });
 });
@@ -146,24 +145,19 @@ exports.capturePayPalOrder = asyncHandler(async (req, res) => {
   const unit    = captureData.purchase_units?.[0];
   const capture = unit?.payments?.captures?.[0];
   const paidOk =
-    unit?.reference_id === appointment._id.toString() &&
+    unit?.reference_id === appointment._id &&
     capture?.status === 'COMPLETED' &&
     capture?.amount?.currency_code === currency() &&
     Number(capture?.amount?.value) === Number(appointment.amount.toFixed(2));
 
   if (!paidOk) {
-    console.error('PayPal capture did not match appointment', appointment._id.toString(), capture);
+    console.error('PayPal capture did not match appointment', appointment._id, capture);
     throw new AppError('Payment could not be verified. Please contact support.', 400);
   }
 
-  appointment.payment.status        = 'paid';
-  appointment.payment.method        = 'paypal';
-  appointment.payment.transactionId = capture.id;
-  appointment.payment.paidAt        = new Date();
-  appointment.status                = 'confirmed';
-  await appointment.save();
+  const paid = await Appointment.markPaidWithPayPal(appointment._id, capture.id);
 
-  res.status(200).json({ success: true, message: 'Payment successful', appointment });
+  res.status(200).json({ success: true, message: 'Payment successful', appointment: paid });
 });
 
 // @desc    Get PayPal client ID (public - needed by frontend SDK)
@@ -181,14 +175,14 @@ exports.getPayPalClientId = asyncHandler(async (req, res) => {
 // @route   GET /api/payment/verify/:appointmentId
 // @access  Private (patient of the appointment, its doctor, or admin)
 exports.verifyPayment = asyncHandler(async (req, res) => {
-  const appointment = await Appointment.findById(req.params.appointmentId).populate('doctor', 'user');
+  const appointment = await Appointment.findWithDetails(req.params.appointmentId);
   if (!appointment) throw new AppError('Appointment not found', 404);
 
-  const userId = req.user._id.toString();
+  const userId = req.user._id;
   const allowed =
     req.user.role === 'admin' ||
-    appointment.patient.toString() === userId ||
-    appointment.doctor?.user?.toString() === userId;
+    appointment.patient._id === userId ||
+    appointment.doctor.user._id === userId;
   if (!allowed) throw new AppError('Not authorized', 403);
 
   res.status(200).json({

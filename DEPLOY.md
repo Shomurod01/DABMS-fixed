@@ -24,7 +24,7 @@ this, so **New → Blueprint** will fill it in for you.
 
 | Key | Required | Notes |
 | --- | --- | --- |
-| `MONGODB_URI` | yes | Atlas connection string, with your real password |
+| `DATABASE_URL` | yes | Supabase **Session pooler** address, with your real password |
 | `JWT_SECRET` | yes | 32+ random characters (production refuses to start with less) |
 | `NODE_ENV` | yes | `production` |
 | `NODE_VERSION` | recommended | `22` |
@@ -34,19 +34,26 @@ this, so **New → Blueprint** will fill it in for you.
 | `PAYPAL_CLIENT_ID`, `PAYPAL_CLIENT_SECRET`, `PAYPAL_MODE`, `PAYPAL_CURRENCY` | no | Without them the Pay button explains that online payment isn't available |
 | `EMAIL_*` | no | See the SMTP note below |
 
-## MongoDB Atlas
+## Supabase
 
-Atlas → **Network Access** must allow Render. Render's free instances don't have a fixed IP, so
-add `0.0.0.0/0` (and rely on a strong database password), or use Render's published outbound IP
-ranges. A blocked connection shows up in the logs as *"Could not connect to MongoDB"*.
+1. **Tables:** in a new project, run `dabms/backend/supabase/migrations/20261222100000_create_dabms_schema.sql`
+   once in the **SQL Editor**.
+2. **Address:** click **Connect** and copy the **Session pooler** address into `DATABASE_URL`. The
+   "Direct connection" address won't work on Render, because it needs IPv6. If your password has characters
+   such as `@`, `#` or `/`, percent-encode them.
+3. **Pausing:** free projects pause after about a week without use. Resume them from the Supabase dashboard.
+
+The tables are in a private `dabms` schema that only the backend can read. Supabase's public API can't see
+them, so leave `dabms` out of the **Exposed schemas** setting. The connection is encrypted and checked against
+Supabase's certificate in `dabms/backend/certs`, which is public and safe to commit.
 
 ## First admin account
 
-Run once from your own machine (it talks to Atlas directly):
+Run once from your own machine (it talks to Supabase directly):
 
 ```bash
 cd dabms/backend
-MONGODB_URI='mongodb+srv://…' ADMIN_EMAIL='you@example.com' ADMIN_PASSWORD='a-long-password' NODE_ENV=production node seed.js
+DATABASE_URL='postgresql://…' ADMIN_EMAIL='you@example.com' ADMIN_PASSWORD='a-long-password' NODE_ENV=production node seed.js
 ```
 
 In production only the admin is created — demo doctors use a well-known password and are skipped

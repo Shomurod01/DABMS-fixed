@@ -1,5 +1,5 @@
-const mongoose = require('mongoose');
 const dotenv = require('dotenv');
+const { connectDB } = require('./config/db');
 const User = require('./models/User');
 const Doctor = require('./models/Doctor');
 const { upcomingSlots } = require('./utils/seedHelpers');
@@ -19,11 +19,11 @@ const seedMoreDoctors = async () => {
       process.exit(1);
     }
 
-    await mongoose.connect(process.env.MONGODB_URI);
-    console.log('MongoDB connected');
+    await connectDB();
+    console.log('Database connected');
 
     for (const doc of specializations) {
-      const exists = await User.findOne({ email: doc.email });
+      const exists = await User.findByEmail(doc.email);
       if (!exists) {
         const user = await User.create({
           name: doc.name,

@@ -1,14 +1,13 @@
-const mongoose = require('mongoose');
 const dotenv = require('dotenv');
+const { connectDB } = require('./config/db');
 const Doctor = require('./models/Doctor');
-const User = require('./models/User');
 
 dotenv.config();
 
 const checkDoctors = async () => {
   try {
-    await mongoose.connect(process.env.MONGODB_URI);
-    const doctors = await Doctor.find().populate('user', 'name email profileImage');
+    await connectDB();
+    const doctors = (await Doctor.listAll({ limit: 1000, skip: 0 })).doctors;
     doctors.forEach(d => {
       console.log(`Doctor: ${d.user.name}`);
       console.log(`Email: ${d.user.email}`);

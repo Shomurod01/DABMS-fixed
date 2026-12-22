@@ -18,14 +18,27 @@ const apiNotFound = (req, res) => {
   res.status(404).json({ success: false, message: 'This route does not exist' });
 };
 
+const DATABASE_ERRORS = {
+  '22P02': { statusCode: 404, message: 'Could not find what you were looking for' }, // an id that isn't a valid id
+  '22007': { statusCode: 400, message: 'That date or time is not valid' },
+  '22008': { statusCode: 400, message: 'That date or time is not valid' },           // e.g. 31 February
+  '22021': { statusCode: 400, message: 'Some of the text you entered is not valid' },
+  '23505': { statusCode: 400, message: 'That value is already taken' },
+  '23514': { statusCode: 400, message: 'Some of the details you entered are not valid' },
+};
+const UNIQUE_MESSAGES = {
+  users_email_key:              'That email is already taken',
+  appointments_one_live_booking: 'That time slot is no longer available',
+};
+
 // sits at the bottom of the middleware stack and handles any error that bubbles up
 const errorHandler = (err, req, res, next) => {
   let statusCode = err.statusCode || err.status || 500;
   let message    = err.message;
 
-  if (err.name === 'CastError')           { statusCode = 404; message = 'Could not find what you were looking for'; }
-  if (err.code === 11000)                 { statusCode = 400; message = `That ${Object.keys(err.keyValue || {})[0] || 'value'} is already taken`; }
-  if (err.name === 'ValidationError')     { statusCode = 400; message = Object.values(err.errors).map((v) => v.message).join(', '); }
+  // Postgres error codes: https://www.postgresql.org/docs/current/errcodes-appendix.html
+  const known = DATABASE_ERRORS[err.code];
+  if (known)                              { statusCode = known.statusCode; message = UNIQUE_MESSAGES[err.constraint] || known.message; }
   if (err.name === 'JsonWebTokenError')   { statusCode = 401; message = 'Invalid login token'; }
   if (err.name === 'TokenExpiredError')   { statusCode = 401; message = 'Your session has expired, please log in again'; }
   if (err.name === 'MulterError')         { statusCode = 400; message = err.code === 'LIMIT_FILE_SIZE' ? 'That file is too large' : err.message; }

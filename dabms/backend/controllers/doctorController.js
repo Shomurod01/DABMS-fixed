@@ -2,18 +2,11 @@ const User        = require('../models/User');
 const Doctor      = require('../models/Doctor');
 const Appointment = require('../models/Appointment');
 const { asyncHandler, AppError } = require('../middleware/errorMiddleware');
-const { escapeRegex, asString, parsePagination } = require('../utils/query');
-const {
-  DATE_RE, TIME_RE, isPastSlot, cancelAppointmentAtomically,
-} = require('../utils/slots');
-
-const STATUSES = ['pending', 'confirmed', 'completed', 'cancelled'];
-
-// what the public is allowed to see about a doctor (no earnings, no contact details)
-const PUBLIC_FIELDS = '-totalEarnings -completedAppointments';
+const { asString, parsePagination } = require('../utils/query');
+const { DATE_RE, TIME_RE, isPastSlot } = require('../utils/slots');
 
 const getMyDoctorProfile = async (userId) => {
-  const doctor = await Doctor.findOne({ user: userId });
+  const doctor = await Doctor.findByUserId(userId);
   if (!doctor) throw new AppError('Doctor profile not found', 404);
   return doctor;
 };
@@ -24,24 +17,7 @@ exports.getDoctors = asyncHandler(async (req, res) => {
   const speciality = asString(req.query.speciality);
   const search     = asString(req.query.search);
 
-  // doctors whose account is switched off, or who don't match the name search, are left out
-  // BEFORE paging — so the page counts and the search results are correct
-  const userFilter = { role: 'doctor', isActive: true };
-  if (search) userFilter.name = { $regex: escapeRegex(search), $options: 'i' };
-  const userIds = await User.distinct('_id', userFilter);
-
-  const filter = { isVerified: true, available: true, user: { $in: userIds } };
-  if (speciality) filter.speciality = { $regex: escapeRegex(speciality), $options: 'i' };
-
-  const [doctors, total] = await Promise.all([
-    Doctor.find(filter)
-      .select(`${PUBLIC_FIELDS} -slots`)
-      .populate('user', 'name profileImage gender')
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit),
-    Doctor.countDocuments(filter),
-  ]);
+  const { doctors, total } = await Doctor.listPublic({ speciality, search, limit, skip });
 
   res.status(200).json({
     success: true,
@@ -55,16 +31,14 @@ exports.getDoctors = asyncHandler(async (req, res) => {
 
 // get a single doctors full profile — public
 exports.getDoctorById = asyncHandler(async (req, res) => {
-  const doctor = await Doctor.findOne({ _id: req.params.id, isVerified: true })
-    .select(PUBLIC_FIELDS)
-    .populate('user', 'name profileImage gender isActive');
+  const doctor = await Doctor.findWithUser(req.params.id);
+  if (!doctor?.isVerified || !doctor.user.isActive) throw new AppError('Doctor not found', 404);
 
-  if (!doctor || !doctor.user?.isActive) throw new AppError('Doctor not found', 404);
-
-  const data = doctor.toObject();
-  delete data.user.isActive;
+  // the public must not see earnings or contact details
+  const { totalEarnings, completedAppointments, ...data } = doctor;
+  data.user = Doctor.pick(doctor.user, ['name', 'profileImage', 'gender']);
   // patients only need the times they can still book
-  data.slots = (data.slots || []).filter((s) => !s.isBooked && !isPastSlot(s.date, s.startTime));
+  data.slots = doctor.slots.filter((s) => !s.isBooked && !isPastSlot(s.date, s.startTime));
 
   res.status(200).json({ success: true, doctor: data });
 });
@@ -73,29 +47,12 @@ exports.getDoctorById = asyncHandler(async (req, res) => {
 exports.getDoctorDashboard = asyncHandler(async (req, res) => {
   const doctor = await getMyDoctorProfile(req.user._id);
 
-  const appointments = await Appointment.find({ doctor: doctor._id })
-    .populate('patient', 'name email profileImage phone')
-    .sort({ createdAt: -1 });
+  const [{ total, ...stats }, { appointments }] = await Promise.all([
+    Appointment.stats({ doctorId: doctor._id }),
+    Appointment.list({ doctorId: doctor._id, limit: 5 }),
+  ]);
 
-  const count = (status) => appointments.filter((a) => a.status === status).length;
-
-  // only count earnings from completed paid appointments
-  const earnings = appointments
-    .filter((a) => a.status === 'completed' && a.payment.status === 'paid')
-    .reduce((sum, a) => sum + a.amount, 0);
-
-  res.status(200).json({
-    success: true,
-    stats: {
-      pending: count('pending'),
-      confirmed: count('confirmed'),
-      completed: count('completed'),
-      cancelled: count('cancelled'),
-      earnings,
-    },
-    recentAppointments: appointments.slice(0, 5),
-    doctor,
-  });
+  res.status(200).json({ success: true, stats, recentAppointments: appointments, doctor });
 });
 
 // get all the appointments for this doctor with optional status filter
@@ -105,17 +62,12 @@ exports.getDoctorAppointments = asyncHandler(async (req, res) => {
   const { page, limit, skip } = parsePagination(req.query, { defaultLimit: 10 });
   const status = asString(req.query.status);
 
-  const filter = { doctor: doctor._id };
-  if (STATUSES.includes(status)) filter.status = status;
-
-  const [appointments, total] = await Promise.all([
-    Appointment.find(filter)
-      .populate('patient', 'name email profileImage phone gender dob')
-      .sort({ slotDate: -1 })
-      .skip(skip)
-      .limit(limit),
-    Appointment.countDocuments(filter),
-  ]);
+  const { appointments, total } = await Appointment.list({
+    doctorId: doctor._id,
+    status: Appointment.STATUSES.includes(status) ? status : undefined,
+    order: 'visit',
+    limit, skip,
+  });
 
   res.status(200).json({
     success: true,
@@ -131,28 +83,24 @@ exports.getDoctorAppointments = asyncHandler(async (req, res) => {
 exports.updateDoctorProfile = asyncHandler(async (req, res) => {
   const { speciality, degree, experience, about, fees, available, address } = req.body;
 
-  const doctor = await getMyDoctorProfile(req.user._id);
+  const { _id } = await getMyDoctorProfile(req.user._id);
 
-  if (speciality !== undefined) doctor.speciality = speciality;
-  if (degree      !== undefined) doctor.degree     = degree;
-  if (experience  !== undefined) doctor.experience = experience;
-  if (about       !== undefined) doctor.about      = about;
-  if (fees        !== undefined) doctor.fees       = fees;
-  if (available   !== undefined) doctor.available  = available === 'true' || available === true;
-
-  if (address !== undefined) {
+  let parsedAddress = address;
+  if (typeof address === 'string') {
     try {
-      doctor.address = typeof address === 'string' ? JSON.parse(address) : address;
+      parsedAddress = JSON.parse(address);
     } catch (err) {
       throw new AppError('Address is not valid', 400);
     }
   }
 
-  await doctor.save();
+  const doctor = await Doctor.update(_id, {
+    speciality, degree, experience, about, fees, available, address: parsedAddress,
+  });
 
   // update profile photo if one was uploaded
   if (req.file?.path) {
-    await User.findByIdAndUpdate(req.user._id, { profileImage: req.file.path });
+    await User.update(req.user._id, { profileImage: req.file.path });
   }
 
   res.status(200).json({ success: true, message: 'Profile updated', doctor });
@@ -189,60 +137,27 @@ exports.updateSlots = asyncHandler(async (req, res) => {
 
   const doctor = await getMyDoctorProfile(req.user._id);
 
-  // 1) drop the old free slots on the dates being edited (booked ones stay)
-  if (affectedDates.length) {
-    await Doctor.updateOne(
-      { _id: doctor._id },
-      { $pull: { slots: { date: { $in: affectedDates }, isBooked: false } } }
-    );
-  }
+  // times that have already passed are left out
+  const upcoming = clean.filter((s) => !isPastSlot(s.date, s.startTime));
+  const updated  = await Doctor.replaceFreeSlots(doctor._id, affectedDates, upcoming);
 
-  // 2) add the new ones — skipping times that are already booked or already in the past
-  const fresh = await Doctor.findById(doctor._id).select('slots');
-  const bookedKeys = new Set(fresh.slots.filter((s) => s.isBooked).map((s) => `${s.date}|${s.startTime}`));
-  const additions = clean
-    .filter((s) => !bookedKeys.has(`${s.date}|${s.startTime}`) && !isPastSlot(s.date, s.startTime))
-    .map((s) => ({ ...s, isBooked: false }));
-
-  const updated = additions.length
-    ? await Doctor.findByIdAndUpdate(doctor._id, { $push: { slots: { $each: additions } } }, { new: true })
-    : fresh;
-
-  res.status(200).json({ success: true, message: 'Slots updated', slots: updated.slots });
+  res.status(200).json({ success: true, message: 'Slots updated', slots: updated });
 });
 
 // mark an appointment as done
 exports.completeAppointment = asyncHandler(async (req, res) => {
   const doctor = await getMyDoctorProfile(req.user._id);
 
-  // status flips confirmed → completed exactly once, so earnings can't be counted twice
-  const appointment = await Appointment.findOneAndUpdate(
-    { _id: req.params.id, doctor: doctor._id, status: 'confirmed' },
-    { $set: { status: 'completed' } },
-    { new: true }
-  );
+  // also records a cash payment if needed, and adds to the doctor's earnings
+  const appointment = await Appointment.complete(req.params.id, doctor._id);
 
   if (!appointment) {
-    const exists = await Appointment.exists({ _id: req.params.id, doctor: doctor._id });
+    const exists = await Appointment.exists({ id: req.params.id, doctorId: doctor._id });
     throw new AppError(
       exists ? 'Only confirmed appointments can be marked as completed' : 'Appointment not found',
       exists ? 400 : 404
     );
   }
-
-  // if not paid online, assume cash payment upon completion
-  if (appointment.payment.status !== 'paid') {
-    appointment.payment.status = 'paid';
-    appointment.payment.method = 'cash';
-    appointment.payment.paidAt = new Date();
-    await appointment.save();
-  }
-
-  // update the doctors earnings and completed count
-  await Doctor.updateOne(
-    { _id: doctor._id },
-    { $inc: { completedAppointments: 1, totalEarnings: appointment.amount } }
-  );
 
   res.status(200).json({ success: true, message: 'Appointment marked as completed' });
 });
@@ -250,12 +165,12 @@ exports.completeAppointment = asyncHandler(async (req, res) => {
 // doctor cancels one of their appointments
 exports.cancelAppointment = asyncHandler(async (req, res) => {
   const doctor = await getMyDoctorProfile(req.user._id);
-  const filter = { _id: req.params.id, doctor: doctor._id };
+  const scope  = { id: req.params.id, doctorId: doctor._id };
 
-  const cancelled = await cancelAppointmentAtomically(filter, asString(req.body.reason), 'doctor');
+  const cancelled = await Appointment.cancel(scope, asString(req.body.reason), 'doctor');
 
   if (!cancelled) {
-    const exists = await Appointment.exists(filter);
+    const exists = await Appointment.exists(scope);
     throw new AppError(exists ? "This appointment can't be cancelled anymore" : 'Appointment not found', exists ? 400 : 404);
   }
 
@@ -264,7 +179,7 @@ exports.cancelAppointment = asyncHandler(async (req, res) => {
 
 // get a list of all available specialities — used for the filter sidebar
 exports.getSpecialities = asyncHandler(async (req, res) => {
-  const specialities = await Doctor.distinct('speciality', { isVerified: true });
+  const specialities = await Doctor.specialities();
   res.status(200).json({ success: true, specialities });
 });
 
@@ -272,9 +187,7 @@ exports.getSpecialities = asyncHandler(async (req, res) => {
 exports.getDoctorPatients = asyncHandler(async (req, res) => {
   const doctor = await getMyDoctorProfile(req.user._id);
 
-  const patientIds = await Appointment.distinct('patient', { doctor: doctor._id });
-  const patients = await User.find({ _id: { $in: patientIds } })
-    .select('name email profileImage phone gender dob');
+  const patients = await Appointment.patientsOf(doctor._id);
 
   res.status(200).json({ success: true, count: patients.length, patients });
 });
@@ -283,9 +196,9 @@ exports.getDoctorPatients = asyncHandler(async (req, res) => {
 exports.getPatientHistory = asyncHandler(async (req, res) => {
   const doctor = await getMyDoctorProfile(req.user._id);
 
-  const history = await Appointment.find({ doctor: doctor._id, patient: req.params.patientId })
-    .populate('patient', 'name email profileImage phone gender dob')
-    .sort({ slotDate: -1, slotTime: -1 });
+  const { appointments: history } = await Appointment.list({
+    doctorId: doctor._id, patientId: req.params.patientId, order: 'visit',
+  });
 
   res.status(200).json({ success: true, count: history.length, history });
 });

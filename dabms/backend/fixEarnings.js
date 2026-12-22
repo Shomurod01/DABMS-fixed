@@ -1,36 +1,33 @@
 // One-off repair script: recomputes every doctor's totals from the appointments themselves.
 // Safe to run more than once (the old version added to the totals on every run).
 //   node fixEarnings.js
-const mongoose = require('mongoose');
 const dotenv = require('dotenv');
-const Appointment = require('./models/Appointment');
-const Doctor = require('./models/Doctor');
+const { connectDB, query } = require('./config/db');
 
 dotenv.config();
 
 const fixDb = async () => {
   try {
-    await mongoose.connect(process.env.MONGODB_URI);
-    console.log('MongoDB connected');
+    await connectDB();
+    console.log('Database connected');
 
     // completed appointments must count as paid (cash at the clinic)
-    const fixed = await Appointment.updateMany(
-      { status: 'completed', 'payment.status': { $ne: 'paid' } },
-      { $set: { 'payment.status': 'paid', 'payment.method': 'cash' } }
+    const fixed = await query(
+      `update dabms.appointments set payment_status = 'paid', payment_method = 'cash'
+        where status = 'completed' and payment_status <> 'paid'`
     );
-    console.log(`Marked ${fixed.modifiedCount} completed appointment(s) as paid.`);
+    console.log(`Marked ${fixed.rowCount} completed appointment(s) as paid.`);
 
-    const totals = await Appointment.aggregate([
-      { $match: { status: 'completed' } },
-      { $group: { _id: '$doctor', earnings: { $sum: '$amount' }, count: { $sum: 1 } } },
-    ]);
-
-    await Doctor.updateMany({}, { $set: { totalEarnings: 0, completedAppointments: 0 } });
-    for (const t of totals) {
-      await Doctor.updateOne({ _id: t._id }, { $set: { totalEarnings: t.earnings, completedAppointments: t.count } });
-    }
-
-    console.log(`Recalculated totals for ${totals.length} doctor(s).`);
+    const totals = await query(
+      `update dabms.doctors d
+          set total_earnings = t.earnings, completed_appointments = t.visits
+         from (select d2.id, coalesce(sum(a.amount), 0) as earnings, count(a.id) as visits
+                 from dabms.doctors d2
+                 left join dabms.appointments a on a.doctor_id = d2.id and a.status = 'completed'
+                group by d2.id) t
+        where t.id = d.id`
+    );
+    console.log(`Recalculated totals for ${totals.rowCount} doctor(s).`);
     process.exit(0);
   } catch (err) {
     console.error('Error fixing DB:', err);

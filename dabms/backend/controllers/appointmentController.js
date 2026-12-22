@@ -2,7 +2,7 @@ const Appointment = require('../models/Appointment');
 const Doctor      = require('../models/Doctor');
 const { asyncHandler, AppError } = require('../middleware/errorMiddleware');
 const { sendEmail, appointmentConfirmedEmail } = require('../utils/sendEmail');
-const { DATE_RE, TIME_RE, isPastSlot, claimSlot, releaseSlot } = require('../utils/slots');
+const { DATE_RE, TIME_RE, isPastSlot } = require('../utils/slots');
 
 // book a new appointment — only patients can do this
 exports.bookAppointment = asyncHandler(async (req, res) => {
@@ -12,7 +12,7 @@ exports.bookAppointment = asyncHandler(async (req, res) => {
     throw new AppError('Please choose a doctor, a date and a time', 400);
   }
 
-  const doctor = await Doctor.findById(doctorId).populate('user', 'name email profileImage isActive');
+  const doctor = await Doctor.findWithUser(doctorId);
   if (!doctor || !doctor.user?.isActive) throw new AppError('Doctor not found', 404);
 
   if (!doctor.isVerified) throw new AppError("This doctor hasn't been verified yet", 400);
@@ -20,54 +20,40 @@ exports.bookAppointment = asyncHandler(async (req, res) => {
 
   if (isPastSlot(slotDate, slotTime)) throw new AppError('That time has already passed', 400);
 
+  const patient      = req.user;
+  const bookingNotes = typeof notes === 'string' ? notes : '';
+  if (bookingNotes.length > 500) throw new AppError('Notes cannot exceed 500 characters', 400);
+
   // dont let a patient double-book the same doctor at the same time
-  const existing = await Appointment.findOne({
-    patient:  req.user._id,
-    doctor:   doctorId,
+  if (await Appointment.hasLiveBooking(patient._id, doctorId, slotDate, slotTime)) {
+    throw new AppError('You already have an appointment at this time', 400);
+  }
+
+  // if two people click at the same moment, only one of them gets the slot
+  const appointment = await Appointment.book({
+    patientId: patient._id,
+    doctorId,
     slotDate,
     slotTime,
-    status:   { $in: ['pending', 'confirmed'] },
+    amount:    doctor.fees,
+    notes:     bookingNotes,
+    // save a snapshot of the patient and doctor info at booking time
+    patientData: {
+      name:    patient.name,
+      email:   patient.email,
+      phone:   patient.phone,
+      gender:  patient.gender,
+      dob:     patient.dob,
+      address: patient.address,
+      image:   patient.profileImage,
+    },
+    doctorData: {
+      name:       doctor.user.name,
+      speciality: doctor.speciality,
+      fees:       doctor.fees,
+      image:      doctor.user.profileImage,
+    },
   });
-  if (existing) throw new AppError('You already have an appointment at this time', 400);
-
-  // grab the slot first, in one atomic step — if two people click at the same moment,
-  // only one of them gets it
-  const claimed = await claimSlot(doctorId, slotDate, slotTime);
-  if (!claimed) throw new AppError('That time slot is no longer available', 400);
-
-  const patient = req.user;
-  let appointment;
-
-  try {
-    appointment = await Appointment.create({
-      patient:  patient._id,
-      doctor:   doctorId,
-      slotDate,
-      slotTime,
-      amount:   doctor.fees,
-      notes:    typeof notes === 'string' ? notes : '',
-      // save a snapshot of the patient and doctor info at booking time
-      patientData: {
-        name:    patient.name,
-        email:   patient.email,
-        phone:   patient.phone,
-        gender:  patient.gender,
-        dob:     patient.dob,
-        address: patient.address,
-        image:   patient.profileImage,
-      },
-      doctorData: {
-        name:       doctor.user.name,
-        speciality: doctor.speciality,
-        fees:       doctor.fees,
-        image:      doctor.user.profileImage,
-      },
-    });
-  } catch (err) {
-    // booking failed after the slot was taken — give the slot back
-    await releaseSlot(doctorId, slotDate, slotTime).catch(console.error);
-    throw err;
-  }
 
   const addressString = [doctor.address?.line1, doctor.address?.line2].filter(Boolean).join(', ');
 
@@ -83,17 +69,15 @@ exports.bookAppointment = asyncHandler(async (req, res) => {
 
 // get a single appointment by ID
 exports.getAppointmentById = asyncHandler(async (req, res) => {
-  const appointment = await Appointment.findById(req.params.id)
-    .populate('patient', 'name email profileImage phone gender dob address')
-    .populate({ path: 'doctor', populate: { path: 'user', select: 'name email profileImage phone' } });
+  const appointment = await Appointment.findWithDetails(req.params.id);
 
   if (!appointment) throw new AppError('Appointment not found', 404);
 
   // only the patient, the doctor, or an admin can view this
-  const userId    = req.user._id.toString();
-  const isPatient = appointment.patient?._id.toString() === userId;
+  const userId    = req.user._id;
+  const isPatient = appointment.patient._id === userId;
   const isAdmin   = req.user.role === 'admin';
-  const isDoctor  = req.user.role === 'doctor' && appointment.doctor?.user?._id.toString() === userId;
+  const isDoctor  = req.user.role === 'doctor' && appointment.doctor.user._id === userId;
 
   if (!isPatient && !isAdmin && !isDoctor) {
     throw new AppError("You don't have permission to view this appointment", 403);
@@ -104,17 +88,13 @@ exports.getAppointmentById = asyncHandler(async (req, res) => {
 
 // doctor confirms a pending appointment
 exports.confirmAppointment = asyncHandler(async (req, res) => {
-  const doctorProfile = await Doctor.findOne({ user: req.user._id });
+  const doctorProfile = await Doctor.findByUserId(req.user._id);
   if (!doctorProfile) throw new AppError('Doctor profile not found', 404);
 
-  const appointment = await Appointment.findOneAndUpdate(
-    { _id: req.params.id, doctor: doctorProfile._id, status: 'pending' },
-    { $set: { status: 'confirmed' } },
-    { new: true }
-  );
+  const appointment = await Appointment.confirm(req.params.id, doctorProfile._id);
 
   if (!appointment) {
-    const exists = await Appointment.exists({ _id: req.params.id, doctor: doctorProfile._id });
+    const exists = await Appointment.exists({ id: req.params.id, doctorId: doctorProfile._id });
     throw new AppError(exists ? 'This appointment is no longer pending' : 'Appointment not found', exists ? 400 : 404);
   }
 

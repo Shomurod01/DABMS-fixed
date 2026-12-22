@@ -1,16 +1,15 @@
 const path = require('path');
 const fs   = require('fs');
 const express  = require('express');
-const mongoose = require('mongoose');
 const cors     = require('cors');
 const dotenv   = require('dotenv');
 
 dotenv.config();
 
 const { errorHandler, apiNotFound } = require('./middleware/errorMiddleware');
-const { sanitizeRequest } = require('./middleware/sanitize');
 const { rateLimit }       = require('./utils/rateLimit');
 const { allowedOrigins }  = require('./utils/urls');
+const { query, connectDB, closeDB } = require('./config/db');
 
 const app = express();
 
@@ -27,7 +26,6 @@ app.use(cors({
 
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
-app.use(sanitizeRequest);
 
 app.use((req, res, next) => {
   res.set({
@@ -57,10 +55,11 @@ app.use('/api/admin',        require('./routes/adminRoutes'));
 app.use('/api/appointments', require('./routes/appointmentRoutes'));
 app.use('/api/payment',      require('./routes/paymentRoutes'));
 
-app.get('/api/health', (req, res) => {
+app.get('/api/health', async (req, res) => {
+  const connected = await query('select 1').then(() => true, () => false);
   res.json({
     status: 'OK',
-    db: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+    db: connected ? 'connected' : 'disconnected',
     timestamp: new Date(),
   });
 });
@@ -87,7 +86,7 @@ app.use(errorHandler);
 
 const start = async () => {
   // stop early with a clear message instead of failing later
-  const missing = ['MONGODB_URI', 'JWT_SECRET'].filter((k) => !process.env[k]);
+  const missing = ['DATABASE_URL', 'JWT_SECRET'].filter((k) => !process.env[k]);
   if (missing.length) {
     console.error(`Missing required environment variable(s): ${missing.join(', ')}`);
     process.exit(1);
@@ -100,15 +99,13 @@ const start = async () => {
   const PORT = process.env.PORT || 5000;
 
   try {
-    await mongoose.connect(process.env.MONGODB_URI, {
-      serverSelectionTimeoutMS: 10000,
-      socketTimeoutMS: 45000,
-      family: 4,
-    });
-    console.log('MongoDB connected');
+    await connectDB();
+    console.log('Supabase database connected');
   } catch (err) {
-    console.error('Could not connect to MongoDB:', err.message);
-    console.error('If you use MongoDB Atlas, check the connection string and that Network Access allows your host (e.g. 0.0.0.0/0 for Render).');
+    console.error('Could not use the Supabase database:', err.message);
+    console.error(err.code === '42P01' || err.code === '3F000'
+      ? 'The tables are missing. Run the SQL in supabase/migrations first (see DEPLOY.md).'
+      : 'Check that DATABASE_URL is the "Session pooler" address from Supabase, with your real password, and that the project is not paused.');
     process.exit(1);
   }
 
@@ -121,7 +118,7 @@ const start = async () => {
 
   // Render sends SIGTERM on every deploy — finish in-flight requests first
   process.on('SIGTERM', () => {
-    server.close(() => mongoose.connection.close(false).finally(() => process.exit(0)));
+    server.close(() => closeDB().finally(() => process.exit(0)));
   });
 };
 

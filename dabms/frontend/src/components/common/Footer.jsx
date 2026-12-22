@@ -52,7 +52,7 @@ const Footer = () => (
 
       <div className="border-t border-slate-200 mt-10 pt-6 flex flex-col sm:flex-row items-center justify-between gap-3">
         <p className="text-muted text-sm">© {new Date().getFullYear()} DABMS. All rights reserved.</p>
-        <p className="text-slate-400 text-xs">Built with MERN Stack · Secured with JWT</p>
+        <p className="text-slate-400 text-xs">Built with React, Node.js and Supabase · Secured with JWT</p>
       </div>
     </div>
   </footer>
